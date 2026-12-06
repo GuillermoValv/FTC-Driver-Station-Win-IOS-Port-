@@ -1,0 +1,37 @@
+name: FtcDriverStation
+options:
+  bundleIdPrefix: com.ftcport
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  FtcDriverStation:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources/FtcRobocolCore
+      - path: FtcDriverStationApp
+        excludes:
+          - Info.plist
+    info:
+      path: FtcDriverStationApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.ftcport.driverstation
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: FtcDriverStationApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+  FtcRobocolCoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Tests/FtcRobocolCoreTests
+    dependencies:
+      - target: FtcDriverStation
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/FtcDriverStation.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/FtcDriverStation"
+        BUNDLE_LOADER: "$(TEST_HOST)"
