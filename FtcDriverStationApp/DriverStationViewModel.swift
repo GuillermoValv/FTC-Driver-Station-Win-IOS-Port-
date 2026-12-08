@@ -21,6 +21,19 @@ public struct DialogAlert: Identifiable, Equatable {
     public let message: String
 }
 
+/// Non-isolated lifecycle container so `deinit` can clean up resources safely under Swift strict concurrency.
+private final class DriverStationResources {
+    let client = RobocolClient()
+    let gamepadManager = IOSGamepadManager()
+    var uiTimer: Timer?
+
+    deinit {
+        uiTimer?.invalidate()
+        client.stop()
+        gamepadManager.stopRumble()
+    }
+}
+
 @MainActor
 public final class DriverStationViewModel: ObservableObject {
     public static let matchDurationMs = 150_000
@@ -84,26 +97,23 @@ public final class DriverStationViewModel: ObservableObject {
     @Published public var configFiles: [RobotConfigFile] = []
     @Published public var selectedConfigFile: RobotConfigFile?
     @Published public var configTree = RobotConfigTree()
+    @Published public var selectedModuleID: UUID?
+    @Published public var selectedConfigCategory: ConfigFlavorCategory = .motors
     @Published public var configXMLText: String = RobotXMLCodec.serialize(RobotConfigTree())
     @Published public var configStatusMessage: String = "Ready."
+    @Published public var configRefreshToken: Int = 0
 
-    private let client = RobocolClient()
-    private let gamepadManager = IOSGamepadManager()
-    private var uiTimer: Timer?
+    public let deviceCatalog = DeviceCatalog()
+    private let resources = DriverStationResources()
     private var lastTimerTickUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
 
     public init() {
-        client.delegate = self
-        client.gamepadSupplier = { [weak self] in
-            self?.gamepadManager.getGamepadsForTransmission() ?? []
+        resources.client.delegate = self
+        let gm = resources.gamepadManager
+        resources.client.gamepadSupplier = {
+            gm.getGamepadsForTransmission()
         }
         startUITimer()
-    }
-
-    deinit {
-        uiTimer?.invalidate()
-        client.stop()
-        gamepadManager.stopRumble()
     }
 
     // MARK: - Computed Properties
@@ -151,11 +161,29 @@ public final class DriverStationViewModel: ObservableObject {
         return timerRemainingMs > 0 ? .orange : .red
     }
 
+    public var allLynxModules: [RobotDeviceNode] {
+        configTree.children
+            .filter { $0.tag == "LynxUsbDevice" }
+            .flatMap { $0.children.filter { $0.tag == "LynxModule" } }
+    }
+
+    public var webcamNodes: [RobotDeviceNode] {
+        configTree.children.filter { $0.tag == "Webcam" }
+    }
+
+    public var selectedModule: RobotDeviceNode? {
+        let mods = allLynxModules
+        if let id = selectedModuleID, let match = mods.first(where: { $0.id == id }) {
+            return match
+        }
+        return mods.first
+    }
+
     // MARK: - Connection & OpMode Actions
 
     public func toggleConnection() {
-        if client.isRunning {
-            client.stop()
+        if resources.client.isRunning {
+            resources.client.stop()
             isSearching = false
             resetDisconnectedState()
             return
@@ -177,8 +205,9 @@ public final class DriverStationViewModel: ObservableObject {
             port = RobocolConstants.port
         }
 
+        clearSessionState()
         do {
-            try client.start(targetHost: host, targetPort: port, bindPort: RobocolConstants.port)
+            try resources.client.start(targetHost: host, targetPort: port, bindPort: RobocolConstants.port)
             isSearching = true
             connectionError = nil
         } catch {
@@ -188,7 +217,7 @@ public final class DriverStationViewModel: ObservableObject {
 
     public func restartRobot() {
         guard isConnected else { return }
-        client.sendCommand(name: "CMD_RESTART_ROBOT")
+        resources.client.sendCommand(name: "CMD_RESTART_ROBOT")
     }
 
     public func selectAutonomous(displayName: String) {
@@ -208,29 +237,29 @@ public final class DriverStationViewModel: ObservableObject {
     public func initOpMode() {
         guard isConnected, queuedOpMode.name != RobocolConstants.defaultOpModeName else { return }
         let matchNum = max(0, min(1000, Int(matchNumberText.trimmingCharacters(in: .whitespaces)) ?? 0))
-        client.sendCommand(name: "CMD_SET_MATCH_NUMBER", extra: "\(matchNum)")
-        client.sendCommand(name: "CMD_INIT_OP_MODE", extra: queuedOpMode.name)
+        resources.client.sendCommand(name: "CMD_SET_MATCH_NUMBER", extra: "\(matchNum)")
+        resources.client.sendCommand(name: "CMD_INIT_OP_MODE", extra: queuedOpMode.name)
     }
 
     public func startOpMode() {
         guard isConnected else { return }
-        client.sendCommand(name: "CMD_RUN_OP_MODE", extra: queuedOpMode.name)
+        resources.client.sendCommand(name: "CMD_RUN_OP_MODE", extra: queuedOpMode.name)
     }
 
     public func stopOpMode() {
         guard isConnected else { return }
-        client.sendCommand(name: "CMD_INIT_OP_MODE", extra: RobocolConstants.defaultOpModeName)
+        resources.client.sendCommand(name: "CMD_INIT_OP_MODE", extra: RobocolConstants.defaultOpModeName)
     }
 
     // MARK: - Gamepads & Timer
 
     public func assignGamepad(index: Int?, to user: GamepadUser) {
-        gamepadManager.assignController(at: index, to: user)
-        gamepadSnapshot = gamepadManager.poll()
+        resources.gamepadManager.assignController(at: index, to: user)
+        gamepadSnapshot = resources.gamepadManager.poll()
     }
 
     public func testRumble(user: GamepadUser) {
-        gamepadManager.rumble(user: user, intensity: 0.6, sharpness: 0.5, durationMs: 250)
+        resources.gamepadManager.rumble(user: user, intensity: 0.6, sharpness: 0.5, durationMs: 250)
     }
 
     public func togglePracticeTimer() {
@@ -262,39 +291,50 @@ public final class DriverStationViewModel: ObservableObject {
 
     public func requestConfigurations() {
         configStatusMessage = "Requesting configuration list..."
-        client.sendCommand(name: "CMD_REQUEST_CONFIGURATIONS")
+        resources.client.sendCommand(name: "CMD_REQUEST_CONFIGURATIONS")
     }
 
     public func fetchConfiguration(_ file: RobotConfigFile) {
         selectedConfigFile = file
         configStatusMessage = "Fetching \(file.name).xml..."
         if let json = try? file.toJSONString() {
-            client.sendCommand(name: "CMD_REQUEST_PARTICULAR_CONFIGURATION", extra: json)
+            resources.client.sendCommand(name: "CMD_REQUEST_PARTICULAR_CONFIGURATION", extra: json)
         }
     }
 
     public func createNewConfiguration() {
         selectedConfigFile = nil
-        configTree = RobotConfigTree()
-        configXMLText = RobotXMLCodec.serialize(configTree)
-        configStatusMessage = "Created blank configuration."
+        let chModule = RobotDeviceNode(
+            tag: "LynxModule",
+            attributes: ["name": "Control Hub", "port": "173"],
+            children: [RobotDeviceNode(tag: "ControlHubImuBHI260AP", attributes: ["name": "imu", "bus": "0", "port": "0"])]
+        )
+        let portal = RobotDeviceNode(
+            tag: "LynxUsbDevice",
+            attributes: ["name": "Control Hub Portal", "parentModuleAddress": "173", "serialNumber": "(embedded)"],
+            children: [chModule]
+        )
+        configTree = RobotConfigTree(robotType: "FirstInspires-FTC", children: [portal])
+        selectedModuleID = chModule.id
+        syncTreeToXML()
+        configStatusMessage = "Created new Control Hub configuration."
     }
 
     public func scanUsbDevices() {
         selectedConfigFile = nil
         configStatusMessage = "Scanning USB bus on Robot Controller..."
-        client.sendCommand(name: "CMD_SCAN")
+        resources.client.sendCommand(name: "CMD_SCAN")
     }
 
     public func activateSelectedConfiguration() {
         guard let file = selectedConfigFile, let json = try? file.toJSONString() else { return }
-        client.sendCommand(name: "CMD_ACTIVATE_CONFIGURATION", extra: json)
+        resources.client.sendCommand(name: "CMD_ACTIVATE_CONFIGURATION", extra: json)
         configStatusMessage = "Sent activate request for \(file.name)."
     }
 
     public func deleteSelectedConfiguration() {
         guard let file = selectedConfigFile, !file.isReadOnly, let json = try? file.toJSONString() else { return }
-        client.sendCommand(name: "CMD_DELETE_CONFIGURATION", extra: json)
+        resources.client.sendCommand(name: "CMD_DELETE_CONFIGURATION", extra: json)
         selectedConfigFile = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.requestConfigurations()
@@ -312,7 +352,7 @@ public final class DriverStationViewModel: ObservableObject {
         let file = RobotConfigFile(name: name, location: "LOCAL_STORAGE", resourceId: 0, isDirty: false)
         guard let json = try? file.toJSONString() else { return }
         let xml = configXMLText.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-        client.sendCommand(name: "CMD_SAVE_CONFIGURATION", extra: "\(json);\(xml)")
+        resources.client.sendCommand(name: "CMD_SAVE_CONFIGURATION", extra: "\(json);\(xml)")
         selectedConfigFile = file
         configStatusMessage = "Saved '\(name)' to Robot Controller."
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
@@ -320,15 +360,122 @@ public final class DriverStationViewModel: ObservableObject {
         }
     }
 
+    public func configuredCount(in module: RobotDeviceNode, category: ConfigFlavorCategory) -> Int {
+        if let bus = category.i2cBus {
+            return RobotConfigPortHelper.i2cBusNodes(in: module, bus: bus, catalog: deviceCatalog).count
+        }
+        return (0..<category.portCount).filter {
+            RobotConfigPortHelper.portNode(in: module, category: category, port: $0, catalog: deviceCatalog) != nil
+        }.count
+    }
+
+    public func setPortDevice(
+        in module: RobotDeviceNode,
+        category: ConfigFlavorCategory,
+        port: Int,
+        xmlTag: String,
+        name: String? = nil
+    ) {
+        let existing = RobotConfigPortHelper.portNode(in: module, category: category, port: port, catalog: deviceCatalog)
+        let resolvedName: String
+        if xmlTag.isEmpty {
+            resolvedName = ""
+        } else if let name {
+            resolvedName = name
+        } else if let existingName = existing?.name, !existingName.isEmpty {
+            resolvedName = existingName
+        } else {
+            resolvedName = "\(category.defaultPrefix)\(port)"
+        }
+        RobotConfigPortHelper.setPortNode(
+            in: module,
+            category: category,
+            port: port,
+            xmlTag: xmlTag,
+            name: resolvedName,
+            catalog: deviceCatalog
+        )
+        syncTreeToXML()
+    }
+
+    public func addI2CDevice(in module: RobotDeviceNode, bus: Int) {
+        let count = RobotConfigPortHelper.i2cBusNodes(in: module, bus: bus, catalog: deviceCatalog).count
+        let defaultTag = deviceCatalog.i2c.dropFirst(3).first?.xmlTag ?? "RevColorSensorV3"
+        let node = RobotDeviceNode(
+            tag: defaultTag,
+            attributes: ["name": "i2c_bus\(bus)_\(count)", "bus": "\(bus)", "port": "0"]
+        )
+        module.children.append(node)
+        syncTreeToXML()
+    }
+
+    public func removeI2CDevice(_ node: RobotDeviceNode, from module: RobotDeviceNode) {
+        module.children.removeAll { $0.id == node.id }
+        syncTreeToXML()
+    }
+
+    public func addHubPortal(serialNumber: String) {
+        let sn = serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalSN = sn.isEmpty ? "(embedded)" : sn
+        let addr = (finalSN == "(embedded)") ? "173" : "2"
+        let hubName = (addr == "173") ? "Control Hub" : "Expansion Hub 2"
+        let mod = RobotDeviceNode(tag: "LynxModule", attributes: ["name": hubName, "port": addr])
+        let portal = RobotDeviceNode(
+            tag: "LynxUsbDevice",
+            attributes: ["name": "\(hubName) Portal", "parentModuleAddress": addr, "serialNumber": finalSN],
+            children: [mod]
+        )
+        configTree.children.append(portal)
+        selectedModuleID = mod.id
+        syncTreeToXML()
+    }
+
+    public func addExpansionHub(nextTo existingMod: RobotDeviceNode, address: Int) {
+        guard let portal = configTree.children.first(where: { $0.children.contains(where: { $0.id == existingMod.id }) }) else {
+            return
+        }
+        let mod = RobotDeviceNode(tag: "LynxModule", attributes: ["name": "Expansion Hub \(address)", "port": "\(address)"])
+        portal.children.append(mod)
+        selectedModuleID = mod.id
+        syncTreeToXML()
+    }
+
+    public func removeModule(_ mod: RobotDeviceNode) {
+        for portal in configTree.children {
+            portal.children.removeAll { $0.id == mod.id }
+        }
+        configTree.children.removeAll { $0.tag == "LynxUsbDevice" && $0.children.isEmpty }
+        selectedModuleID = allLynxModules.first?.id
+        syncTreeToXML()
+    }
+
+    public func addWebcam(name: String, serialNumber: String) {
+        var attrs: [String: String] = ["name": name.trimmingCharacters(in: .whitespacesAndNewlines)]
+        let sn = serialNumber.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sn.isEmpty { attrs["serialNumber"] = sn }
+        configTree.children.append(RobotDeviceNode(tag: "Webcam", attributes: attrs))
+        syncTreeToXML()
+    }
+
+    public func removeWebcam(_ wc: RobotDeviceNode) {
+        configTree.children.removeAll { $0.id == wc.id }
+        syncTreeToXML()
+    }
+
     public func syncTreeToXML() {
         configXMLText = RobotXMLCodec.serialize(configTree)
+        configRefreshToken &+= 1
     }
 
     @discardableResult
     public func applyXMLToTree() -> Bool {
         do {
             configTree = try RobotXMLCodec.parse(configXMLText)
-            configStatusMessage = "Applied XML to device tree."
+            if selectedModule == nil {
+                selectedModuleID = allLynxModules.first?.id
+            }
+            configRefreshToken &+= 1
+            configStatusMessage = "Applied XML to configurator."
             return true
         } catch {
             configStatusMessage = "XML error: \(error.localizedDescription)"
@@ -339,7 +486,7 @@ public final class DriverStationViewModel: ObservableObject {
     // MARK: - Private Helpers
 
     private func startUITimer() {
-        uiTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        resources.uiTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.tick50ms()
             }
@@ -347,7 +494,7 @@ public final class DriverStationViewModel: ObservableObject {
     }
 
     private func tick50ms() {
-        gamepadSnapshot = gamepadManager.poll()
+        gamepadSnapshot = resources.gamepadManager.poll()
         if timerRunning {
             let now = ProcessInfo.processInfo.systemUptime
             let elapsedMs = max(0, Int((now - lastTimerTickUptime) * 1000.0))
@@ -374,6 +521,22 @@ public final class DriverStationViewModel: ObservableObject {
         opModePhase = .initReady
     }
 
+    private func clearSessionState() {
+        clearTelemetry()
+        systemBanner = nil
+        allOpModes = []
+        queuedOpMode = OpModeMeta(
+            name: RobocolConstants.defaultOpModeName,
+            flavor: "SYSTEM",
+            systemOpModeBaseDisplayName: "Stop Robot"
+        )
+        preselectedTeleop = nil
+        selectedAutoName = "Select Autonomous..."
+        selectedTeleopName = "Select TeleOp..."
+        activeConfigName = "<No Config Set>"
+        resetDisconnectedState()
+    }
+
     private func resetDisconnectedState() {
         isConnected = false
         connectedHost = ""
@@ -384,6 +547,7 @@ public final class DriverStationViewModel: ObservableObject {
         rcBatteryPercent = nil
         pingMs = 0
         bytesPerSecond = 0
+        timerRunning = false
     }
 
     private func handleCommand(_ cmd: CommandPacket) {
@@ -404,6 +568,9 @@ public final class DriverStationViewModel: ObservableObject {
             if let cfg = try? RobotConfigFile.fromJSONString(cmd.extra) {
                 activeConfigName = cfg.name
             }
+
+        case "CMD_NOTIFY_USER_DEVICE_LIST":
+            deviceCatalog.updateFromUserDeviceList(cmd.extra)
 
         case "CMD_NOTIFY_ROBOT_STATE":
             if let raw = Int8(cmd.extra), let st = RobotState(rawValue: raw) {
@@ -442,8 +609,9 @@ public final class DriverStationViewModel: ObservableObject {
         case "CMD_REQUEST_PARTICULAR_CONFIGURATION_RESP":
             do {
                 configTree = try RobotXMLCodec.parse(cmd.extra)
-                configXMLText = RobotXMLCodec.serialize(configTree)
-                configStatusMessage = "Configuration XML loaded."
+                selectedModuleID = allLynxModules.first?.id
+                syncTreeToXML()
+                configStatusMessage = "Configuration loaded."
             } catch {
                 configXMLText = cmd.extra
                 configStatusMessage = "XML parse warning: \(error.localizedDescription)"
@@ -462,7 +630,7 @@ public final class DriverStationViewModel: ObservableObject {
 
     private func handleOpModeEvent(name opName: String, isInit: Bool) {
         if opName == RobocolConstants.defaultOpModeName {
-            client.setKeepAlivesEnabled(false)
+            resources.client.setKeepAlivesEnabled(false)
             timerRunning = false
             if autoQueueTeleop, let tele = preselectedTeleop, queuedOpMode.flavor == "AUTONOMOUS" {
                 queueOpMode(tele)
@@ -477,7 +645,7 @@ public final class DriverStationViewModel: ObservableObject {
         let meta = allOpModes.first(where: { $0.name == opName }) ?? OpModeMeta(name: opName)
         queuedOpMode = meta
         if isInit {
-            client.setKeepAlivesEnabled(true)
+            resources.client.setKeepAlivesEnabled(true)
             clearTelemetry()
             timerRunning = false
             timerRemainingMs = (meta.flavor == "AUTONOMOUS") ? Self.autoDurationMs : Self.matchDurationMs
@@ -498,7 +666,7 @@ public final class DriverStationViewModel: ObservableObject {
               let first = p.steps?.first else { return }
         let user: GamepadUser = (p.user == 2) ? .two : .one
         let intensity = max(first.large ?? 0.5, first.small ?? 0.5)
-        gamepadManager.rumble(user: user, intensity: intensity, sharpness: 0.5, durationMs: first.duration ?? 250)
+        resources.gamepadManager.rumble(user: user, intensity: intensity, sharpness: 0.5, durationMs: first.duration ?? 250)
     }
 
     private func handleTelemetry(_ pkt: TelemetryMessagePacket) {
@@ -573,12 +741,13 @@ public final class DriverStationViewModel: ObservableObject {
             return
         }
         configTree = RobotConfigTree()
+        selectedModuleID = nil
         var lynxCount = 0
         for dev in devices {
             let upper = dev.deviceType.uppercased()
             if upper.contains("LYNX") {
                 lynxCount += 1
-                client.sendCommand(name: "CMD_DISCOVER_LYNX_MODULES", extra: dev.serialNumber)
+                resources.client.sendCommand(name: "CMD_DISCOVER_LYNX_MODULES", extra: dev.serialNumber)
             } else if upper.contains("WEBCAM") {
                 configTree.children.append(
                     RobotDeviceNode(tag: "Webcam", attributes: ["name": "Webcam 1", "serialNumber": dev.serialNumber])
@@ -616,13 +785,17 @@ public final class DriverStationViewModel: ObservableObject {
             let label = (mod.isParent && mod.moduleAddress == 173) ? "Control Hub" : "Expansion Hub \(mod.moduleAddress)"
             let modNode = RobotDeviceNode(tag: "LynxModule", attributes: ["name": label, "port": "\(mod.moduleAddress)"])
             if let imu = mod.imuType, imu.uppercased() != "NONE" {
+                let imuTag = imu.uppercased().contains("BHI260") ? "ControlHubImuBHI260AP" : "LynxEmbeddedIMU"
                 modNode.children.append(
-                    RobotDeviceNode(tag: "LynxEmbeddedIMU", attributes: ["name": "imu", "bus": "0", "port": "0"])
+                    RobotDeviceNode(tag: imuTag, attributes: ["name": "imu", "bus": "0", "port": "0"])
                 )
             }
             usbNode.children.append(modNode)
         }
         configTree.children.append(usbNode)
+        if selectedModule == nil {
+            selectedModuleID = allLynxModules.first?.id
+        }
         syncTreeToXML()
         configStatusMessage = "Discovered \(metaList.modules.count) Lynx module(s) on \(metaList.serialNumber)."
     }

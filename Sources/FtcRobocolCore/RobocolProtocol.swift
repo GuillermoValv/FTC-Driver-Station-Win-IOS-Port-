@@ -59,7 +59,7 @@ public enum MsgType: UInt8, Sendable {
 public enum RobotState: Int8, Sendable {
     case unknown = -1
     case notStarted = 0
-    case `init` = 1
+    case initializing = 1
     case running = 2
     case stopped = 3
     case emergencyStop = 4
@@ -68,7 +68,7 @@ public enum RobotState: Int8, Sendable {
         switch self {
         case .unknown: return "Unknown"
         case .notStarted: return "Not Started"
-        case .init: return "Init"
+        case .initializing: return "Init"
         case .running: return "Running"
         case .stopped: return "Stopped"
         case .emergencyStop: return "Emergency Stop"
@@ -298,8 +298,11 @@ public struct PeerDiscoveryPacket: Sendable, Equatable {
             throw RobocolProtocolError.packetTooShort(expected: 13, actual: data.count)
         }
         var r = ByteReader(data)
-        _ = try r.readUInt8()
-        _ = try r.readUInt16BE()
+        let rawType = try r.readUInt8()
+        let payloadLen = try r.readUInt16BE()
+        guard rawType == MsgType.peerDiscovery.rawValue, payloadLen == 10 else {
+            throw RobocolProtocolError.malformedPayload("Invalid PeerDiscovery header")
+        }
         let ver = try r.readUInt8()
         guard ver == RobocolConstants.robocolVersion else {
             throw RobocolProtocolError.incompatibleVersion(remote: ver, local: RobocolConstants.robocolVersion)
@@ -810,7 +813,14 @@ public enum RobocolPacket: Sendable, Equatable {
             )
         }
         guard let msgType = MsgType(rawValue: data[data.startIndex]) else {
-            return .empty
+            throw RobocolProtocolError.malformedPayload("Unknown MsgType \(data[data.startIndex])")
+        }
+        let payloadLen = Int((UInt16(data[data.startIndex + 1]) << 8) | UInt16(data[data.startIndex + 2]))
+        if msgType != .peerDiscovery && data.count < RobocolConstants.headerLength + payloadLen {
+            throw RobocolProtocolError.packetTooShort(
+                expected: RobocolConstants.headerLength + payloadLen,
+                actual: data.count
+            )
         }
         switch msgType {
         case .empty:

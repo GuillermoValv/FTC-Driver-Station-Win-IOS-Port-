@@ -334,27 +334,47 @@ public final class RobocolClient {
             let senderAddr = withUnsafePointer(to: &storage) { ptr in
                 ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
             }
+            let senderIP = Self.ipString(from: senderAddr)
+
+            lock.lock()
+            let expectedIP = targetAddr.map { Self.ipString(from: $0) }
+            let isBroadcast = expectedIP == "255.255.255.255" || (expectedIP?.hasSuffix(".255") == true)
+            lock.unlock()
+
+            if let expectedIP, !isBroadcast, senderIP != expectedIP {
+                continue
+            }
 
             let data = Data(buffer[0..<received])
             let nowMono = ProcessInfo.processInfo.systemUptime
             let nowNs = DispatchTime.now().uptimeNanoseconds
 
-            lock.lock()
-            lastRecvMono = nowMono
-            rxBytesWindow += received
-            if nowMono - lastBpsCheckMono >= 0.5 {
-                let elapsed = max(0.001, nowMono - lastBpsCheckMono)
-                currentBps = Int(Double(rxBytesWindow) / elapsed)
-                rxBytesWindow = 0
-                lastBpsCheckMono = nowMono
-            }
-            lock.unlock()
-
             do {
                 let packet = try RobocolPacket.decode(data)
-                switch packet {
-                case .peerDiscovery(let pd):
+                if case .peerDiscovery(let pd) = packet {
                     handlePeerDiscovery(pd, from: senderAddr)
+                    continue
+                }
+
+                lock.lock()
+                let isActivePeer = peerConnected && peerHostString == senderIP && peerAddr?.sin_port == senderAddr.sin_port
+                if isActivePeer {
+                    lastRecvMono = nowMono
+                    rxBytesWindow += received
+                    if nowMono - lastBpsCheckMono >= 0.5 {
+                        let elapsed = max(0.001, nowMono - lastBpsCheckMono)
+                        currentBps = Int(Double(rxBytesWindow) / elapsed)
+                        rxBytesWindow = 0
+                        lastBpsCheckMono = nowMono
+                    }
+                }
+                lock.unlock()
+
+                guard isActivePeer else { continue }
+
+                switch packet {
+                case .peerDiscovery:
+                    break
                 case .heartbeat(let hb):
                     handleHeartbeat(hb, nowNs: nowNs)
                 case .command(let cmd):
@@ -368,7 +388,9 @@ public final class RobocolClient {
                     break
                 }
             } catch let protoErr as RobocolProtocolError {
-                delegate?.robocolClient(self, didEncounterError: protoErr.localizedDescription)
+                if case .incompatibleVersion = protoErr {
+                    delegate?.robocolClient(self, didEncounterError: protoErr.localizedDescription)
+                }
             } catch {
                 // Ignore transient malformed datagrams
             }

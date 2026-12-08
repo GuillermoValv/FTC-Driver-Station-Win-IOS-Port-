@@ -43,12 +43,16 @@ public struct DriverStationView: View {
             .sheet(isPresented: $showConfigEditor) {
                 ConfigEditorView(vm: vm)
             }
-            .alert(item: $vm.dialogAlert) { dialog in
-                Alert(
-                    title: Text(dialog.title),
-                    message: Text(dialog.message),
-                    dismissButton: .default(Text("OK"))
+            .alert(
+                vm.dialogAlert?.title ?? "Robot Controller",
+                isPresented: Binding(
+                    get: { vm.dialogAlert != nil },
+                    set: { if !$0 { vm.dialogAlert = nil } }
                 )
+            ) {
+                Button("OK", role: .cancel) { vm.dialogAlert = nil }
+            } message: {
+                Text(vm.dialogAlert?.message ?? "")
             }
         }
     }
@@ -288,7 +292,7 @@ public struct DriverStationView: View {
 
     private var gamepadSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("GAMEPADS (Start + A / Start + B)")
+            Text("GAMEPADS (Start+A / Options+Cross = P1, Start+B = P2)")
                 .font(.caption.bold())
                 .foregroundStyle(.secondary)
 
@@ -426,7 +430,7 @@ public struct DriverStationView: View {
         guard vm.isConnected else { return .secondary }
         switch vm.robotState {
         case .running: return .green
-        case .init: return .teal
+        case .initializing: return .teal
         case .stopped: return .orange
         case .emergencyStop: return .red
         default: return .secondary

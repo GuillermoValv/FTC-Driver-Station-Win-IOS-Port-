@@ -67,7 +67,7 @@ final class RobocolCoreTests: XCTestCase {
         let telem = TelemetryMessagePacket(
             timestamp: 1_700_000_000,
             isSorted: false,
-            robotState: .init,
+            robotState: .initializing,
             tag: "TELEMETRY_DATA",
             dataStrings: ["Status": "Initialized", "$Robot$Battery$Level$": "12.84"],
             dataNumbers: ["Heading": 90.25],
@@ -78,7 +78,7 @@ final class RobocolCoreTests: XCTestCase {
             return XCTFail("Expected telemetry packet")
         }
         XCTAssertFalse(out.isSorted)
-        XCTAssertEqual(out.robotState, .init)
+        XCTAssertEqual(out.robotState, .initializing)
         XCTAssertEqual(out.dataStrings["Status"], "Initialized")
         XCTAssertEqual(out.dataNumbers["Heading"] ?? 0, 90.25, accuracy: 0.001)
     }
@@ -135,5 +135,17 @@ final class RobocolCoreTests: XCTestCase {
         XCTAssertNil(err)
         XCTAssertEqual(devices.count, 2)
         XCTAssertEqual(devices[0].serialNumber, "DQ2E9999")
+
+        let catalog = DeviceCatalog()
+        let mod = RobotDeviceNode(tag: "LynxModule", attributes: ["name": "Control Hub", "port": "173"])
+        RobotConfigPortHelper.setPortNode(
+            in: mod, category: .motors, port: 0, xmlTag: "RevRobotics20HDHexMotor", name: "left_drive", catalog: catalog
+        )
+        XCTAssertEqual(
+            RobotConfigPortHelper.portNode(in: mod, category: .motors, port: 0, catalog: catalog)?.name,
+            "left_drive"
+        )
+        RobotConfigPortHelper.setPortNode(in: mod, category: .motors, port: 0, xmlTag: "", name: "", catalog: catalog)
+        XCTAssertNil(RobotConfigPortHelper.portNode(in: mod, category: .motors, port: 0, catalog: catalog))
     }
 }
