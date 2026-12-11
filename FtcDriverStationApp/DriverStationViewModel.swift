@@ -101,6 +101,7 @@ public final class DriverStationViewModel: ObservableObject {
     @Published public var selectedConfigCategory: ConfigFlavorCategory = .motors
     @Published public var configXMLText: String = RobotXMLCodec.serialize(RobotConfigTree())
     @Published public var configStatusMessage: String = "Ready."
+    @Published public var configErrorMessage: String?
     @Published public var configRefreshToken: Int = 0
 
     public let deviceCatalog = DeviceCatalog()
@@ -335,25 +336,74 @@ public final class DriverStationViewModel: ObservableObject {
     public func deleteSelectedConfiguration() {
         guard let file = selectedConfigFile, !file.isReadOnly, let json = try? file.toJSONString() else { return }
         resources.client.sendCommand(name: "CMD_DELETE_CONFIGURATION", extra: json)
+        configFiles.removeAll { $0.name == file.name }
         selectedConfigFile = nil
+        configStatusMessage = "Deleted '\(file.name)' from Robot Controller."
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
             self?.requestConfigurations()
         }
     }
 
+    private func findEmptyDeviceNames() -> [String] {
+        var emptyItems: [String] = []
+        func walk(_ node: RobotDeviceNode) {
+            let trimmed = (node.attributes["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if let port = node.attributes["port"], !port.isEmpty {
+                    emptyItems.append("\(node.tag) (port \(port))")
+                } else {
+                    emptyItems.append(node.tag)
+                }
+            }
+            for child in node.children {
+                walk(child)
+            }
+        }
+        for top in configTree.children {
+            walk(top)
+        }
+        return emptyItems
+    }
+
     public func saveConfiguration(named rawName: String, fromRawXML: Bool) {
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return }
+        var name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.lowercased().hasSuffix(".xml") {
+            name = String(name.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let illegalChars = CharacterSet(charactersIn: "?:\"*|/\\<>")
+        guard !name.isEmpty,
+              name.caseInsensitiveCompare("<No Config Set>") != .orderedSame,
+              name.rangeOfCharacter(from: illegalChars) == nil else {
+            configErrorMessage = "Please enter a valid configuration name without ? : \" * | / \\ < >."
+            return
+        }
+
         if fromRawXML {
-            guard applyXMLToTree() else { return }
+            guard applyXMLToTree() else {
+                configErrorMessage = configStatusMessage
+                return
+            }
         } else {
             syncTreeToXML()
         }
+
+        let emptyDevices = findEmptyDeviceNames()
+        if !emptyDevices.isEmpty {
+            let preview = emptyDevices.prefix(8).map { "• \($0)" }.joined(separator: "\n")
+            configErrorMessage = "Every configured hub/device must have a non-empty name before saving:\n\n\(preview)"
+            return
+        }
+
         let file = RobotConfigFile(name: name, location: "LOCAL_STORAGE", resourceId: 0, isDirty: false)
         guard let json = try? file.toJSONString() else { return }
         let xml = configXMLText.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
         resources.client.sendCommand(name: "CMD_SAVE_CONFIGURATION", extra: "\(json);\(xml)")
         selectedConfigFile = file
+        activeConfigName = name
+        if !configFiles.contains(where: { $0.name == name }) {
+            configFiles.append(file)
+            configFiles.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        }
         configStatusMessage = "Saved '\(name)' to Robot Controller."
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.requestConfigurations()
@@ -604,6 +654,10 @@ public final class DriverStationViewModel: ObservableObject {
             if let files = try? RobotConfigFile.listFromJSONString(cmd.extra) {
                 configFiles = files
                 configStatusMessage = "Loaded \(files.count) configuration(s)."
+                if selectedConfigFile == nil && configTree.children.isEmpty, !files.isEmpty {
+                    let target = files.first(where: { $0.name == activeConfigName }) ?? files[0]
+                    fetchConfiguration(target)
+                }
             }
 
         case "CMD_REQUEST_PARTICULAR_CONFIGURATION_RESP":
@@ -792,10 +846,16 @@ public final class DriverStationViewModel: ObservableObject {
             }
             usbNode.children.append(modNode)
         }
-        configTree.children.append(usbNode)
-        if selectedModule == nil {
-            selectedModuleID = allLynxModules.first?.id
+        let sn = metaList.serialNumber
+        if !sn.isEmpty,
+           let idx = configTree.children.firstIndex(where: {
+               $0.tag == "LynxUsbDevice" && $0.attributes["serialNumber"] == sn
+           }) {
+            configTree.children[idx] = usbNode
+        } else {
+            configTree.children.append(usbNode)
         }
+        selectedModuleID = allLynxModules.contains(where: { $0.id == selectedModuleID }) ? selectedModuleID : allLynxModules.first?.id
         syncTreeToXML()
         configStatusMessage = "Discovered \(metaList.modules.count) Lynx module(s) on \(metaList.serialNumber)."
     }

@@ -8,8 +8,10 @@ private enum ConfigEditorTab: String, CaseIterable {
 public struct ConfigEditorView: View {
     @ObservedObject var vm: DriverStationViewModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var tab: ConfigEditorTab = .hardware
+    @State private var lastTab: ConfigEditorTab = .hardware
     @State private var showSavePrompt = false
     @State private var saveNameInput = "RobotConfig"
     @State private var showAddPortalPrompt = false
@@ -24,20 +26,15 @@ public struct ConfigEditorView: View {
 
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 10) {
-                savedConfigsSection
-                tabPickerSection
-                if tab == .hardware {
-                    hardwareConfiguratorSection
-                } else {
-                    rawXMLSection
+            GeometryReader { geo in
+                let isPadLayout = horizontalSizeClass == .regular && geo.size.width >= 720
+                Group {
+                    if isPadLayout {
+                        iPadBody(sidebarWidth: min(310, max(250, geo.size.width * 0.28)))
+                    } else {
+                        compactBody
+                    }
                 }
-                Text(vm.configStatusMessage)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal)
-                    .padding(.bottom, 6)
             }
             .navigationTitle("Configure Robot")
             .navigationBarTitleDisplayMode(.inline)
@@ -84,10 +81,198 @@ public struct ConfigEditorView: View {
                     vm.addWebcam(name: webcamNameInput, serialNumber: webcamSerialInput)
                 }
             }
+            .alert(
+                "Configuration Error",
+                isPresented: Binding(
+                    get: { vm.configErrorMessage != nil },
+                    set: { if !$0 { vm.configErrorMessage = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { vm.configErrorMessage = nil }
+            } message: {
+                Text(vm.configErrorMessage ?? "")
+            }
         }
     }
 
-    private var savedConfigsSection: some View {
+    // MARK: - Compact (iPhone) vs Split (iPad) Layouts
+
+    private var compactBody: some View {
+        VStack(spacing: 10) {
+            savedConfigsStrip
+            tabPickerSection
+            if tab == .hardware {
+                VStack(spacing: 10) {
+                    hubsStrip
+                    portEditorPane(isWideRow: false)
+                }
+            } else {
+                rawXMLSection
+            }
+            statusFooter
+        }
+    }
+
+    private func iPadBody(sidebarWidth: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                iPadSidebar
+                    .frame(width: sidebarWidth)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground))
+
+                Divider()
+
+                VStack(spacing: 10) {
+                    tabPickerSection
+                        .padding(.top, 10)
+                    if tab == .hardware {
+                        portEditorPane(isWideRow: true)
+                    } else {
+                        rawXMLSection
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Divider()
+            statusFooter
+                .padding(.vertical, 6)
+        }
+    }
+
+    private var iPadSidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Configurations on Robot")
+                            .font(.subheadline.bold())
+                        Spacer()
+                        Button("Refresh") { vm.requestConfigurations() }
+                            .font(.caption)
+                        Button("New") { vm.createNewConfiguration() }
+                            .font(.caption)
+                    }
+                    Text("Active: \(vm.activeConfigName)")
+                        .font(.caption)
+                        .foregroundStyle(.cyan)
+
+                    ForEach(vm.configFiles) { cfg in
+                        let isSelected = vm.selectedConfigFile?.id == cfg.id
+                        Button {
+                            vm.fetchConfiguration(cfg)
+                        } label: {
+                            HStack {
+                                Text(cfg.name)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Spacer()
+                                if cfg.isReadOnly {
+                                    Text("[RO]").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                if cfg.name == vm.activeConfigName {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.green)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSelected ? Color.blue.opacity(0.35) : Color(uiColor: .tertiarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let sel = vm.selectedConfigFile {
+                        HStack(spacing: 8) {
+                            Button("Activate") {
+                                vm.activateSelectedConfiguration()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .controlSize(.small)
+
+                            if !sel.isReadOnly {
+                                Button("Delete", role: .destructive) {
+                                    vm.deleteSelectedConfiguration()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Hubs & USB Devices")
+                            .font(.subheadline.bold())
+                        Spacer()
+                        Button("+ Hub") {
+                            portalSerialInput = "(embedded)"
+                            showAddPortalPrompt = true
+                        }
+                        .font(.caption)
+                        Button("+ Cam") {
+                            webcamNameInput = "Webcam 1"
+                            webcamSerialInput = ""
+                            showAddWebcamPrompt = true
+                        }
+                        .font(.caption)
+                    }
+
+                    ForEach(vm.allLynxModules) { mod in
+                        let isSel = vm.selectedModule?.id == mod.id
+                        let addr = mod.attributes["port"] ?? "?"
+                        Button {
+                            vm.selectedModuleID = mod.id
+                        } label: {
+                            HStack {
+                                Text(mod.name.isEmpty ? "Hub \(addr)" : mod.name)
+                                    .font(.subheadline)
+                                Spacer()
+                                Text("Addr \(addr)")
+                                    .font(.caption2)
+                                    .foregroundStyle(isSel ? .white.opacity(0.9) : .secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSel ? Color.blue : Color(uiColor: .tertiarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .foregroundStyle(isSel ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ForEach(vm.webcamNodes) { wc in
+                        HStack {
+                            Text("Webcam: \(wc.name)")
+                                .font(.caption)
+                            Spacer()
+                            Button(role: .destructive) {
+                                vm.removeWebcam(wc)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.green.opacity(0.2), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private var savedConfigsStrip: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Saved Configurations (Active: \(vm.activeConfigName))")
@@ -152,6 +337,68 @@ public struct ConfigEditorView: View {
         .padding(.top, 8)
     }
 
+    private var hubsStrip: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Hubs & USB Devices")
+                    .font(.caption.bold())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("+ Hub Portal") {
+                    portalSerialInput = "(embedded)"
+                    showAddPortalPrompt = true
+                }
+                .font(.caption)
+                Button("+ Webcam") {
+                    webcamNameInput = "Webcam 1"
+                    webcamSerialInput = ""
+                    showAddWebcamPrompt = true
+                }
+                .font(.caption)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(vm.allLynxModules) { mod in
+                        let isSel = vm.selectedModule?.id == mod.id
+                        let addr = mod.attributes["port"] ?? "?"
+                        Button {
+                            vm.selectedModuleID = mod.id
+                        } label: {
+                            Text("\(mod.name.isEmpty ? "Hub \(addr)" : mod.name) (Addr \(addr))")
+                                .font(.caption.bold())
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    isSel ? Color.blue : Color(uiColor: .tertiarySystemGroupedBackground),
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                                .foregroundStyle(isSel ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    ForEach(vm.webcamNodes) { wc in
+                        HStack(spacing: 4) {
+                            Text("Webcam: \(wc.name)")
+                                .font(.caption)
+                            Button {
+                                vm.removeWebcam(wc)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.green.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+        }
+        .padding(.horizontal)
+    }
+
     private var tabPickerSection: some View {
         Picker("Editor Mode", selection: $tab) {
             ForEach(ConfigEditorTab.allCases, id: \.self) { m in
@@ -161,79 +408,26 @@ public struct ConfigEditorView: View {
         .pickerStyle(.segmented)
         .padding(.horizontal)
         .onChange(of: tab) { newTab in
+            guard newTab != lastTab else { return }
             if newTab == .xml {
                 vm.syncTreeToXML()
+                lastTab = .xml
             } else {
-                vm.applyXMLToTree()
+                if vm.applyXMLToTree() {
+                    lastTab = .hardware
+                } else {
+                    vm.configErrorMessage = vm.configStatusMessage
+                    tab = .xml
+                    lastTab = .xml
+                }
             }
         }
     }
 
-    private var hardwareConfiguratorSection: some View {
-        VStack(spacing: 10) {
-            // Hubs & Webcams bar
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Hubs & USB Devices")
-                        .font(.caption.bold())
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("+ Hub Portal") {
-                        portalSerialInput = "(embedded)"
-                        showAddPortalPrompt = true
-                    }
-                    .font(.caption)
-                    Button("+ Webcam") {
-                        webcamNameInput = "Webcam 1"
-                        webcamSerialInput = ""
-                        showAddWebcamPrompt = true
-                    }
-                    .font(.caption)
-                }
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(vm.allLynxModules) { mod in
-                            let isSel = vm.selectedModule?.id == mod.id
-                            let addr = mod.attributes["port"] ?? "?"
-                            Button {
-                                vm.selectedModuleID = mod.id
-                            } label: {
-                                Text("\(mod.name.isEmpty ? "Hub \(addr)" : mod.name) (Addr \(addr))")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        isSel ? Color.blue : Color(uiColor: .tertiarySystemGroupedBackground),
-                                        in: RoundedRectangle(cornerRadius: 8)
-                                    )
-                                    .foregroundStyle(isSel ? .white : .primary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        ForEach(vm.webcamNodes) { wc in
-                            HStack(spacing: 4) {
-                                Text("Webcam: \(wc.name)")
-                                    .font(.caption)
-                                Button {
-                                    vm.removeWebcam(wc)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Color.green.opacity(0.25), in: RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal)
-
-            if let mod = vm.selectedModule {
-                // Category picker bar
+    @ViewBuilder
+    private func portEditorPane(isWideRow: Bool) -> some View {
+        if let mod = vm.selectedModule {
+            VStack(spacing: 10) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(ConfigFlavorCategory.allCases) { cat in
@@ -258,7 +452,6 @@ public struct ConfigEditorView: View {
                     .padding(.horizontal)
                 }
 
-                // Port rows list
                 List {
                     Section {
                         ModuleHeaderRow(module: mod, vm: vm)
@@ -274,7 +467,7 @@ public struct ConfigEditorView: View {
 
                             let busNodes = RobotConfigPortHelper.i2cBusNodes(in: mod, bus: bus, catalog: vm.deviceCatalog)
                             ForEach(busNodes) { node in
-                                I2CPortDropdownRow(module: mod, node: node, bus: bus, vm: vm)
+                                I2CPortDropdownRow(module: mod, node: node, bus: bus, isWideRow: isWideRow, vm: vm)
                             }
                         } header: {
                             Text("I2C Bus \(bus)")
@@ -286,6 +479,7 @@ public struct ConfigEditorView: View {
                                     module: mod,
                                     category: vm.selectedConfigCategory,
                                     port: port,
+                                    isWideRow: isWideRow,
                                     vm: vm
                                 )
                             }
@@ -296,18 +490,18 @@ public struct ConfigEditorView: View {
                 }
                 .listStyle(.insetGrouped)
                 .id("\(mod.id)-\(vm.selectedConfigCategory.rawValue)")
-            } else {
-                Spacer()
-                VStack(spacing: 8) {
-                    Text("No Control Hub or Expansion Hub in this configuration.")
-                        .foregroundStyle(.secondary)
-                    Button("Create Control Hub Template") {
-                        vm.createNewConfiguration()
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-                Spacer()
             }
+        } else {
+            Spacer()
+            VStack(spacing: 8) {
+                Text("No Control Hub or Expansion Hub in this configuration.")
+                    .foregroundStyle(.secondary)
+                Button("Create Control Hub Template") {
+                    vm.createNewConfiguration()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            Spacer()
         }
     }
 
@@ -321,7 +515,12 @@ public struct ConfigEditorView: View {
 
             HStack {
                 Button("Apply XML to Configurator") {
-                    vm.applyXMLToTree()
+                    if vm.applyXMLToTree() {
+                        lastTab = .hardware
+                        tab = .hardware
+                    } else {
+                        vm.configErrorMessage = vm.configStatusMessage
+                    }
                 }
                 .buttonStyle(.bordered)
 
@@ -330,7 +529,17 @@ public struct ConfigEditorView: View {
                 }
                 .buttonStyle(.bordered)
             }
+            .padding(.bottom, 4)
         }
+    }
+
+    private var statusFooter: some View {
+        Text(vm.configStatusMessage)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.bottom, 6)
     }
 }
 
@@ -366,10 +575,12 @@ private struct ModuleHeaderRow: View {
                     vm.addExpansionHub(nextTo: module, address: 2)
                 }
                 .font(.caption)
+                .buttonStyle(.borderless)
                 Button("Remove Hub", role: .destructive) {
                     vm.removeModule(module)
                 }
                 .font(.caption)
+                .buttonStyle(.borderless)
             }
         }
     }
@@ -379,6 +590,7 @@ private struct FixedPortDropdownRow: View {
     @ObservedObject var module: RobotDeviceNode
     let category: ConfigFlavorCategory
     let port: Int
+    let isWideRow: Bool
     @ObservedObject var vm: DriverStationViewModel
 
     private var existing: RobotDeviceNode? {
@@ -393,51 +605,70 @@ private struct FixedPortDropdownRow: View {
         vm.deviceCatalog.choicesWithTag(vm.deviceCatalog.choices(for: category), xmlTag: currentTag)
     }
 
+    private var typePicker: some View {
+        Picker(
+            "Type",
+            selection: Binding(
+                get: { currentTag },
+                set: { newTag in
+                    vm.setPortDevice(in: module, category: category, port: port, xmlTag: newTag)
+                }
+            )
+        ) {
+            ForEach(choices) { choice in
+                Text(choice.displayName).tag(choice.xmlTag)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var nameField: some View {
+        TextField(
+            currentTag.isEmpty ? "Disabled" : "hardwareMap name...",
+            text: Binding(
+                get: { existing?.name ?? "" },
+                set: { newName in
+                    vm.setPortDevice(
+                        in: module,
+                        category: category,
+                        port: port,
+                        xmlTag: currentTag,
+                        name: newName
+                    )
+                }
+            )
+        )
+        .textFieldStyle(.roundedBorder)
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
+        .disabled(currentTag.isEmpty)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        if isWideRow {
+            HStack(spacing: 12) {
                 Text("Port \(port)")
                     .font(.headline.monospacedDigit())
                     .frame(width: 64, alignment: .leading)
-
-                Picker(
-                    "Type",
-                    selection: Binding(
-                        get: { currentTag },
-                        set: { newTag in
-                            vm.setPortDevice(in: module, category: category, port: port, xmlTag: newTag)
-                        }
-                    )
-                ) {
-                    ForEach(choices) { choice in
-                        Text(choice.displayName).tag(choice.xmlTag)
-                    }
+                typePicker
+                    .frame(minWidth: 230, alignment: .leading)
+                nameField
+            }
+            .padding(.vertical, 2)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Port \(port)")
+                        .font(.headline.monospacedDigit())
+                        .frame(width: 64, alignment: .leading)
+                    typePicker
                 }
-                .pickerStyle(.menu)
+                if !currentTag.isEmpty {
+                    nameField
+                }
             }
-
-            if !currentTag.isEmpty {
-                TextField(
-                    "hardwareMap name...",
-                    text: Binding(
-                        get: { existing?.name ?? "" },
-                        set: { newName in
-                            vm.setPortDevice(
-                                in: module,
-                                category: category,
-                                port: port,
-                                xmlTag: currentTag,
-                                name: newName
-                            )
-                        }
-                    )
-                )
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-            }
+            .padding(.vertical, 2)
         }
-        .padding(.vertical, 2)
     }
 }
 
@@ -445,6 +676,7 @@ private struct I2CPortDropdownRow: View {
     @ObservedObject var module: RobotDeviceNode
     @ObservedObject var node: RobotDeviceNode
     let bus: Int
+    let isWideRow: Bool
     @ObservedObject var vm: DriverStationViewModel
 
     private var choices: [DeviceChoice] {
@@ -452,51 +684,75 @@ private struct I2CPortDropdownRow: View {
             .filter { !$0.xmlTag.isEmpty }
     }
 
+    private var typePicker: some View {
+        Picker(
+            "I2C Type",
+            selection: Binding(
+                get: { node.tag },
+                set: { newTag in
+                    node.tag = newTag
+                    vm.syncTreeToXML()
+                }
+            )
+        ) {
+            ForEach(choices) { choice in
+                Text(choice.displayName).tag(choice.xmlTag)
+            }
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var nameField: some View {
+        TextField(
+            "Sensor name...",
+            text: Binding(
+                get: { node.name },
+                set: { newName in
+                    node.name = newName
+                    vm.syncTreeToXML()
+                }
+            )
+        )
+        .textFieldStyle(.roundedBorder)
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        if isWideRow {
+            HStack(spacing: 12) {
                 Text("Bus \(bus)")
                     .font(.headline.monospacedDigit())
                     .frame(width: 56, alignment: .leading)
-
-                Picker(
-                    "I2C Type",
-                    selection: Binding(
-                        get: { node.tag },
-                        set: { newTag in
-                            node.tag = newTag
-                            vm.syncTreeToXML()
-                        }
-                    )
-                ) {
-                    ForEach(choices) { choice in
-                        Text(choice.displayName).tag(choice.xmlTag)
-                    }
-                }
-                .pickerStyle(.menu)
-
-                Spacer()
+                typePicker
+                    .frame(minWidth: 230, alignment: .leading)
+                nameField
                 Button(role: .destructive) {
                     vm.removeI2CDevice(node, from: module)
                 } label: {
                     Image(systemName: "trash")
                 }
+                .buttonStyle(.borderless)
             }
-
-            TextField(
-                "Sensor name...",
-                text: Binding(
-                    get: { node.name },
-                    set: { newName in
-                        node.name = newName
-                        vm.syncTreeToXML()
+            .padding(.vertical, 2)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Bus \(bus)")
+                        .font(.headline.monospacedDigit())
+                        .frame(width: 56, alignment: .leading)
+                    typePicker
+                    Spacer()
+                    Button(role: .destructive) {
+                        vm.removeI2CDevice(node, from: module)
+                    } label: {
+                        Image(systemName: "trash")
                     }
-                )
-            )
-            .textFieldStyle(.roundedBorder)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
+                    .buttonStyle(.borderless)
+                }
+                nameField
+            }
+            .padding(.vertical, 2)
         }
-        .padding(.vertical, 2)
     }
 }

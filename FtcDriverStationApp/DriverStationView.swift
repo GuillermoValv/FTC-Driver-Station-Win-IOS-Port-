@@ -2,7 +2,8 @@ import SwiftUI
 
 public struct DriverStationView: View {
     @ObservedObject var vm: DriverStationViewModel
-    @State private var showConfigEditor = false
+    @State private var showConfigSheet = false
+    @State private var showConfigFullScreen = false
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     public init(vm: DriverStationViewModel) {
@@ -11,22 +12,27 @@ public struct DriverStationView: View {
 
     public var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 12) {
-                    connectionSection
-                    statusCardsSection
-                    opModeSection
-                    mainContentSection
+            GeometryReader { geo in
+                let isPadLayout = horizontalSizeClass == .regular && geo.size.width >= 760
+                Group {
+                    if isPadLayout {
+                        iPadBody(totalWidth: geo.size.width)
+                    } else {
+                        compactBody
+                    }
                 }
-                .padding()
+                .background(Color(uiColor: .systemGroupedBackground))
             }
-            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("FTC Driver Station")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        showConfigEditor = true
+                        if horizontalSizeClass == .regular {
+                            showConfigFullScreen = true
+                        } else {
+                            showConfigSheet = true
+                        }
                     } label: {
                         Label("Configure", systemImage: "slider.horizontal.3")
                     }
@@ -40,7 +46,10 @@ public struct DriverStationView: View {
                     .disabled(!vm.isConnected)
                 }
             }
-            .sheet(isPresented: $showConfigEditor) {
+            .sheet(isPresented: $showConfigSheet) {
+                ConfigEditorView(vm: vm)
+            }
+            .fullScreenCover(isPresented: $showConfigFullScreen) {
                 ConfigEditorView(vm: vm)
             }
             .alert(
@@ -57,58 +66,147 @@ public struct DriverStationView: View {
         }
     }
 
-    // MARK: - Sections
+    // MARK: - Responsive Root Bodies
 
-    private var connectionSection: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 11, height: 11)
-                Text(connectionLabel)
-                    .font(.subheadline.bold())
-                    .lineLimit(1)
-                Spacer()
-                Text("Ping: \(vm.isConnected ? "\(vm.pingMs) ms" : "--") • \(String(format: "%.1f", Double(vm.bytesPerSecond) / 1024.0)) KB/s")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+    private var compactBody: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                connectionSection(isWide: false)
+                statusCardsSection(isWide: false)
+                opModeSection
+                telemetrySection(expandVertically: false)
+                gamepadSection
             }
-
-            HStack(spacing: 8) {
-                TextField("RC IP (e.g. 192.168.43.1 or 192.168.1.50:20885)", text: $vm.hostInput)
-                    .textFieldStyle(.roundedBorder)
-                    .keyboardType(.URL)
-                    .autocorrectionDisabled()
-                    .textInputAutocapitalization(.never)
-                    .disabled(vm.isSearching || vm.isConnected)
-
-                Button(vm.isSearching || vm.isConnected ? "Disconnect" : "Connect") {
-                    vm.toggleConnection()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(vm.isSearching || vm.isConnected ? .red : .blue)
-            }
-
-            if let err = vm.connectionError {
-                Text(err)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            HStack {
-                Text("Config: \(vm.activeConfigName)")
-                    .font(.caption)
-                    .foregroundStyle(.cyan)
-                Spacer()
-            }
+            .padding()
         }
-        .padding(12)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var statusCardsSection: some View {
-        let columns = [GridItem(.adaptive(minimum: 155), spacing: 10)]
+    private func iPadBody(totalWidth: CGFloat) -> some View {
+        let leftWidth = min(430, max(340, totalWidth * 0.40))
+        return VStack(spacing: 12) {
+            connectionSection(isWide: true)
+            statusCardsSection(isWide: true)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(alignment: .top, spacing: 14) {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        opModeSection
+                        gamepadSection
+                    }
+                }
+                .frame(width: leftWidth)
+
+                telemetrySection(expandVertically: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .padding(16)
+    }
+
+    // MARK: - Sections
+
+    @ViewBuilder
+    private func connectionSection(isWide: Bool) -> some View {
+        if isWide {
+            VStack(spacing: 6) {
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 11, height: 11)
+                    Text(connectionLabel)
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+
+                    TextField("RC IP (e.g. 192.168.43.1 or 192.168.1.50:20885)", text: $vm.hostInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .disabled(vm.isSearching || vm.isConnected)
+                        .frame(maxWidth: 260)
+
+                    Button(vm.isSearching || vm.isConnected ? "Disconnect" : "Connect") {
+                        vm.toggleConnection()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(vm.isSearching || vm.isConnected ? .red : .blue)
+
+                    Spacer()
+
+                    Text("Config: \(vm.activeConfigName)")
+                        .font(.caption.bold())
+                        .foregroundStyle(.cyan)
+                        .lineLimit(1)
+
+                    Text("Ping: \(vm.isConnected ? "\(vm.pingMs) ms" : "--") • \(String(format: "%.1f", Double(vm.bytesPerSecond) / 1024.0)) KB/s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                if let err = vm.connectionError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(12)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        } else {
+            VStack(spacing: 8) {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(statusDotColor)
+                        .frame(width: 11, height: 11)
+                    Text(connectionLabel)
+                        .font(.subheadline.bold())
+                        .lineLimit(1)
+                    Spacer()
+                    Text("Ping: \(vm.isConnected ? "\(vm.pingMs) ms" : "--") • \(String(format: "%.1f", Double(vm.bytesPerSecond) / 1024.0)) KB/s")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("RC IP (e.g. 192.168.43.1 or 192.168.1.50:20885)", text: $vm.hostInput)
+                        .textFieldStyle(.roundedBorder)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .disabled(vm.isSearching || vm.isConnected)
+
+                    Button(vm.isSearching || vm.isConnected ? "Disconnect" : "Connect") {
+                        vm.toggleConnection()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(vm.isSearching || vm.isConnected ? .red : .blue)
+                }
+
+                if let err = vm.connectionError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                HStack {
+                    Text("Config: \(vm.activeConfigName)")
+                        .font(.caption)
+                        .foregroundStyle(.cyan)
+                    Spacer()
+                }
+            }
+            .padding(12)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private func statusCardsSection(isWide: Bool) -> some View {
+        let columns: [GridItem] = isWide
+            ? Array(repeating: GridItem(.flexible(), spacing: 12), count: 4)
+            : [GridItem(.adaptive(minimum: 155), spacing: 10)]
         return LazyVGrid(columns: columns, spacing: 10) {
             // 12V Battery
             VStack(alignment: .leading, spacing: 4) {
@@ -122,7 +220,7 @@ public struct DriverStationView: View {
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.white.opacity(0.85))
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .padding(12)
             .background(vm.batteryCardColor, in: RoundedRectangle(cornerRadius: 12))
 
@@ -139,7 +237,7 @@ public struct DriverStationView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .padding(12)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
@@ -171,7 +269,7 @@ public struct DriverStationView: View {
                     .controlSize(.small)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .padding(12)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
 
@@ -189,7 +287,7 @@ public struct DriverStationView: View {
                         .font(.caption)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .padding(12)
             .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
         }
@@ -241,7 +339,7 @@ public struct DriverStationView: View {
                 } label: {
                     Text("INIT")
                         .font(.headline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 46)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.teal)
@@ -252,7 +350,7 @@ public struct DriverStationView: View {
                 } label: {
                     Text("START")
                         .font(.headline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 46)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.green)
@@ -263,7 +361,7 @@ public struct DriverStationView: View {
                 } label: {
                     Text("STOP")
                         .font(.headline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 46)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -272,22 +370,6 @@ public struct DriverStationView: View {
         }
         .padding(12)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    @ViewBuilder
-    private var mainContentSection: some View {
-        if horizontalSizeClass == .regular {
-            HStack(alignment: .top, spacing: 12) {
-                gamepadSection
-                    .frame(maxWidth: 360)
-                telemetrySection
-            }
-        } else {
-            VStack(spacing: 12) {
-                telemetrySection
-                gamepadSection
-            }
-        }
     }
 
     private var gamepadSection: some View {
@@ -361,7 +443,7 @@ public struct DriverStationView: View {
         .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private var telemetrySection: some View {
+    private func telemetrySection(expandVertically: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text("TELEMETRY")
@@ -399,16 +481,17 @@ public struct DriverStationView: View {
 
             ScrollView {
                 Text(vm.telemetryText.isEmpty ? "No telemetry received yet." : vm.telemetryText)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(.system(expandVertically ? .subheadline : .caption, design: .monospaced))
                     .foregroundStyle(vm.telemetryText.isEmpty ? .secondary : .primary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
-            .frame(minHeight: 220, maxHeight: 360)
-            .padding(10)
+            .frame(minHeight: 220, maxHeight: expandVertically ? .infinity : 360)
+            .padding(12)
             .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
         }
         .padding(12)
+        .frame(maxHeight: expandVertically ? .infinity : nil)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
     }
 
